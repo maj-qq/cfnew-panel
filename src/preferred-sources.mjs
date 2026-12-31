@@ -81,15 +81,37 @@ function probeTraceColo(ip, timeout = 2200) {
   });
 }
 
+async function resolveIpv4List(host) {
+  try {
+    const ips = (await resolve4(host)).filter(ip => isIP(ip) === 4);
+    if (ips.length) return ips;
+  } catch {}
+  try {
+    const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`, {
+      headers: { Accept: 'application/dns-json' },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      return (data.Answer || []).map(a => a.data).filter(ip => isIP(ip) === 4);
+    }
+  } catch {}
+  return [];
+}
+
 async function loadRegionalProxyIps() {
   if (Date.now() < regionalNextRead && regionalRows.length) return regionalRows;
   const groups = await Promise.all(regionalProxyHosts.map(async ({ host, preferColos }) => {
     try {
-      const ips = (await resolve4(host)).filter(ip => isIP(ip) === 4).slice(0, 6);
-      const probed = (await Promise.all(ips.map(ip => probeTraceColo(ip)))).filter(Boolean);
-      const exact = probed.filter(item => preferColos.includes(item.colo));
-      const picked = (exact.length ? exact : probed).slice(0, 2);
-      return picked.map(({ ip, colo }) => ({ ip, isp: '反代', colo }));
+      const ips = (await resolveIpv4List(host)).slice(0, 6);
+      if (!ips.length) return [];
+      const probed = (await Promise.all(ips.map(ip => probeTraceColo(ip, 1500)))).filter(Boolean);
+      if (probed.length) {
+        const exact = probed.filter(item => preferColos.includes(item.colo));
+        return (exact.length ? exact : probed).slice(0, 2).map(({ ip, colo }) => ({ ip, isp: '反代', colo }));
+      }
+      // IPv6-only host cannot probe IPv4 directly; use fresh DNS-resolved IPs directly.
+      return ips.slice(0, 2).map(ip => ({ ip, isp: '反代', colo: preferColos[0] }));
     } catch {
       return [];
     }
