@@ -1,4 +1,6 @@
 import { isIP } from 'node:net';
+import { resolve4 } from 'node:dns/promises';
+import { request as httpsRequest } from 'node:https';
 import bundledCatalog from './preferred-catalog.json' with { type: 'json' };
 
 export const preferredLimits = ['10', '20', '100'];
@@ -43,15 +45,90 @@ function isCatalog(value) {
     && validDefault(value.defaultIpv4, 4) && validDefault(value.defaultIpv6, 6);
 }
 
+const regionalProxyHosts = [
+  { region: 'JP', host: 'ProxyIP.JP.CMLiussss.net', preferColos: ['NRT', 'KIX', 'FUK', 'OKA'] },
+  { region: 'KR', host: 'ProxyIP.KR.CMLiussss.net', preferColos: ['ICN'] },
+  { region: 'SG', host: 'ProxyIP.SG.CMLiussss.net', preferColos: ['SIN'] },
+  { region: 'HK', host: 'ProxyIP.HK.CMLiussss.net', preferColos: ['HKG'] },
+  { region: 'US', host: 'ProxyIP.US.CMLiussss.net', preferColos: ['SJC', 'LAX', 'SEA', 'EWR', 'IAD', 'ORD', 'DFW'] },
+  { region: 'DE', host: 'ProxyIP.DE.CMLiussss.net', preferColos: ['FRA', 'DUS', 'MUC', 'HAM', 'BER'] },
+  { region: 'GB', host: 'ProxyIP.GB.CMLiussss.net', preferColos: ['LHR', 'MAN', 'EDI'] },
+  { region: 'NL', host: 'ProxyIP.NL.CMLiussss.net', preferColos: ['AMS'] },
+  { region: 'SE', host: 'ProxyIP.SE.CMLiussss.net', preferColos: ['ARN'] },
+  { region: 'FI', host: 'ProxyIP.FI.CMLiussss.net', preferColos: ['HEL'] },
+];
+
+let regionalRows = [];
+let regionalNextRead = 0;
+
+function probeTraceColo(ip, timeout = 2200) {
+  return new Promise((resolve) => {
+    const req = httpsRequest({
+      host: ip, port: 443, path: '/cdn-cgi/trace', method: 'GET',
+      servername: 'cloudflare.com', headers: { Host: 'cloudflare.com' },
+      rejectUnauthorized: false, timeout,
+    }, (res) => {
+      let body = '';
+      res.on('data', chunk => { if (body.length < 1024) body += chunk; });
+      res.on('end', () => {
+        const colo = (body.match(/colo=([A-Z]{3})/) || [])[1] || '';
+        resolve(res.statusCode === 200 && colo ? { ip, colo } : null);
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+async function loadRegionalProxyIps() {
+  if (Date.now() < regionalNextRead && regionalRows.length) return regionalRows;
+  const groups = await Promise.all(regionalProxyHosts.map(async ({ host, preferColos }) => {
+    try {
+      const ips = (await resolve4(host)).filter(ip => isIP(ip) === 4).slice(0, 6);
+      const probed = (await Promise.all(ips.map(ip => probeTraceColo(ip)))).filter(Boolean);
+      const exact = probed.filter(item => preferColos.includes(item.colo));
+      const picked = (exact.length ? exact : probed).slice(0, 2);
+      return picked.map(({ ip, colo }) => ({ ip, isp: '反代', colo }));
+    } catch {
+      return [];
+    }
+  }));
+  const seen = new Set();
+  const merged = [];
+  for (const row of groups.flat()) {
+    if (!seen.has(row.ip)) {
+      seen.add(row.ip);
+      merged.push(row);
+    }
+  }
+  if (merged.length) {
+    regionalRows = merged;
+    regionalNextRead = Date.now() + 15 * 60 * 1000;
+  }
+  return regionalRows;
+}
+
 export function loadPreferredCatalog() {
   if (refresh) return refresh;
   if (Date.now() < nextRead) return Promise.resolve(catalog);
   refresh = (async () => {
     try {
-      const response = await fetch(catalogUrl, { signal: AbortSignal.timeout(2500) });
-      if (response.ok) {
+      const [response, extra] = await Promise.all([
+        fetch(catalogUrl, { signal: AbortSignal.timeout(2500) }).catch(() => null),
+        loadRegionalProxyIps().catch(() => []),
+      ]);
+      let base = catalog;
+      if (response?.ok) {
         const data = await response.json();
-        if (isCatalog(data)) catalog = data;
+        if (isCatalog(data)) base = data;
+      }
+      if (extra.length) {
+        const seen = new Set(base.defaultIpv4.map(r => r.ip));
+        const extraUnique = extra.filter(r => !seen.has(r.ip));
+        catalog = { ...base, defaultIpv4: [...base.defaultIpv4, ...extraUnique] };
+      } else {
+        catalog = base;
       }
     } catch {
       // 发布地址短时无法读取时，继续使用已加载的榜单。
